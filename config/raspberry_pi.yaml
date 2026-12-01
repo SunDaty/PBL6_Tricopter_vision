@@ -1,15 +1,29 @@
-# Cấu hình thực tế trên Raspberry Pi 5 + Camera Module v3 + Pixhawk 6C
+# ==============================================================================
+# CẤU HÌNH THỰC TẾ (Raspberry Pi 5 + Camera Module v3 + Pixhawk 6C)
+# Chạy: python3 main.py --real [--debug]
+# Giữ nguyên tối ưu chống sụt áp (Anti-Brownout) và an toàn bay thực tế.
+# ==============================================================================
 mode: real
 
 camera:
   fps: 20
   buffer_count: 2
   rotate_180: true
+  ae_exposure_mode: short      # Màn trập nhanh giảm motion blur
+  af_mode: manual              # Khóa nét cố định tránh AF hunting
+  lens_position: 0.3           # ~3.3 m, DOF sâu
+
+detector:
+  ncnn_threads: 2              # Giới hạn 2 luồng chống sụt áp CPU trên RPi 5
+
+tracker:
+  min_vx: 0.0                  # Khóa trục tiến/lùi trên drone thật (chỉ quay Yaw an toàn)
+  max_vx: 0.0
 
 mavlink:
   conn_str: /dev/ttyAMA0
   baud: 921600
-  control_method: guided_vel   # Có thể đổi sang guided_nogps hoặc rc_override
+  control_method: guided_vel   # guided_vel | guided_nogps | rc_override
 
 web:
   enabled: true
@@ -21,3 +35,5 @@ loop:
   target_fps: 15.0
   headless: true
   auto_lock: true
+  hud_mode: minimal            # Siêu nhẹ, không vẽ deadband/overlay blend -> không tốn CPU RPi 5
+  terminal_log_interval: 0.0

@@ -79,6 +79,7 @@ class TargetTracker:
         reacquire_height_ratio: tuple[float, float] = (0.65, 1.5),
         reacquire_use_color_hist: bool = True,
         reacquire_hist_min_corr: float = 0.45,
+        reacquire_grace_s: float = 0.08,
         single_person_fallback: bool = True,
     ):
         self.frame_width = frame_width
@@ -116,6 +117,7 @@ class TargetTracker:
         self.reacquire_height_max = float(reacquire_height_ratio[1])
         self.reacquire_use_color_hist = bool(reacquire_use_color_hist)
         self.reacquire_hist_min_corr = float(reacquire_hist_min_corr)
+        self.reacquire_grace_s = max(0.0, float(reacquire_grace_s))
         self.single_person_fallback = bool(single_person_fallback)
 
         self.projector = BearingProjector(frame_width=frame_width, hfov_deg=hfov_deg)
@@ -134,9 +136,10 @@ class TargetTracker:
 
         # Trạng thái góc phương vị thế giới & Re-Acquire
         self._theta_target: Optional[float] = None
+        self._theta_has_telem: bool = False
         self._omega_person: float = 0.0
         self._last_theta_time: Optional[float] = None
-        self._coexisting_ids: set[int] = set()
+        self._coexisting_ids: dict[int, float] = {}  # track_id -> last_seen_time (TTL = lost_timeout)
         self._appearance_hist: Optional[np.ndarray] = None
 
         # Thông số phơi ra cho HUD / metrics / log sự kiện
@@ -172,6 +175,7 @@ class TargetTracker:
         self._current_vx = 0.0
         self._last_vx_time = None
         self._theta_target = None
+        self._theta_has_telem = False
         self._omega_person = 0.0
         self._last_theta_time = None
         self._coexisting_ids.clear()
@@ -181,6 +185,26 @@ class TargetTracker:
         self.yaw_deadband.reset()
         self.yaw_pid.reset()
         self.yaw_slew.reset(0.0)
+
+    def _update_coexisting_ids(
+        self,
+        detections: Optional[list[DetectedPerson]],
+        exclude_id: Optional[int],
+        now: float,
+    ):
+        """Cập nhật danh sách ID người khác cùng xuất hiện với TTL = lost_timeout."""
+        if detections:
+            for d in detections:
+                if d.track_id != exclude_id:
+                    self._coexisting_ids[d.track_id] = now
+        ttl = max(1.0, self.lost_timeout)
+        expired = [tid for tid, ts in self._coexisting_ids.items() if (now - ts) > ttl]
+        for tid in expired:
+            del self._coexisting_ids[tid]
+
+    def _active_coexisting_ids(self, now: float) -> set[int]:
+        ttl = max(1.0, self.lost_timeout)
+        return {tid for tid, ts in self._coexisting_ids.items() if (now - ts) <= ttl}
 
     def _calibrate_reference(
         self,
@@ -201,15 +225,14 @@ class TargetTracker:
         self._current_vx = 0.0
         self._last_vx_time = now
 
-        psi_c = psi_capture if (self.latency_comp and psi_capture is not None) else 0.0
+        has_telem = self.latency_comp and psi_capture is not None
+        psi_c = psi_capture if has_telem else 0.0
         self._theta_target = self.projector.px_to_bearing(person.center[0], psi_c)
+        self._theta_has_telem = has_telem
         self._omega_person = 0.0
         self._last_theta_time = now
-        self._coexisting_ids = (
-            {d.track_id for d in detections if d.track_id != person.track_id}
-            if detections
-            else set()
-        )
+        self._coexisting_ids.clear()
+        self._update_coexisting_ids(detections, exclude_id=person.track_id, now=now)
         self._appearance_hist = (
             _extract_torso_hist(frame, person.bbox) if self.reacquire_use_color_hist else None
         )
@@ -280,14 +303,21 @@ class TargetTracker:
         self,
         detections: list[DetectedPerson],
         elapsed: float,
+        now: float,
         frame: Optional[np.ndarray],
         psi_capture: Optional[float],
     ) -> Optional[DetectedPerson]:
         """Tự động nhận lại mục tiêu khi ByteTrack đổi sang ID mới."""
-        if not self.reacquire_enabled or not detections or self._theta_target is None:
+        if (
+            not self.reacquire_enabled
+            or not detections
+            or self._theta_target is None
+            or elapsed < self.reacquire_grace_s
+        ):
             return None
 
-        psi_c = psi_capture if (self.latency_comp and psi_capture is not None) else 0.0
+        active_coexisting = self._active_coexisting_ids(now)
+        psi_c = psi_capture if (self._theta_has_telem and psi_capture is not None) else 0.0
         pred_dt = min(elapsed, self.coast_timeout)
         theta_pred = self._theta_target + self._omega_person * pred_dt
         ref_h = max(1.0, self._last_height_px or self.current_height_px or self.ref_height_px or 100.0)
@@ -297,7 +327,7 @@ class TargetTracker:
         best_score = float("inf")
 
         for cand in detections:
-            if cand.track_id in self._coexisting_ids:
+            if cand.track_id in active_coexisting:
                 continue
 
             theta_cand = self.projector.px_to_bearing(cand.center[0], psi_c)
@@ -334,7 +364,7 @@ class TargetTracker:
         # Fallback an toàn cho kịch bản chỉ có duy nhất 1 người trong khung hình
         if self.single_person_fallback and len(detections) == 1:
             sole = detections[0]
-            if sole.track_id not in self._coexisting_ids:
+            if sole.track_id not in active_coexisting:
                 theta_sole = self.projector.px_to_bearing(sole.center[0], psi_c)
                 ang_diff_deg = abs(math.degrees(wrap_angle_rad(theta_sole - theta_pred)))
                 h_ratio = sole.height / ref_h
@@ -372,9 +402,39 @@ class TargetTracker:
             )
         return self.current_height_px
 
-    def _compute_smooth_vx(self, cur_h: float, now: float) -> float:
+    def _slew_vx_to(self, target_vx: float, now: float) -> float:
+        """Giới hạn gia tốc/giảm tốc mượt cho lệnh vận tốc vx theo max_vx_accel và max_vx_decel."""
+        if self.max_vx <= 0.0:
+            self._current_vx = 0.0
+            self._last_vx_time = now
+            return 0.0
+
+        dt = (
+            now - self._last_vx_time
+            if (self._last_vx_time is not None and now > self._last_vx_time)
+            else 0.0
+        )
+        self._last_vx_time = now
+
+        if dt <= 0.0 or dt > 0.5:
+            self._current_vx = target_vx
+            return self._current_vx
+
+        delta_vx = target_vx - self._current_vx
+        is_braking = (abs(target_vx) < abs(self._current_vx)) or (target_vx * self._current_vx < 0.0)
+        rate_limit = self.max_vx_decel if is_braking else self.max_vx_accel
+        max_step = rate_limit * dt
+
+        if abs(delta_vx) > max_step:
+            self._current_vx += math.copysign(max_step, delta_vx)
+        else:
+            self._current_vx = target_vx
+        return self._current_vx
+
+    def _compute_smooth_vx(self, cur_h: float, now: float, abs_yaw_err_px: float = 0.0) -> float:
         """
-        Tính vận tốc tiến/lùi vx (m/s) có bù quán tính khởi động và giới hạn gia tốc (Slew-Rate).
+        Tính vận tốc tiến/lùi vx (m/s) có bù quán tính khởi động, Yaw-Priority Scaling
+        và giới hạn gia tốc (Slew-Rate).
         """
         if self.ref_height_px is None or cur_h <= 1.0 or self.max_vx <= 0.0:
             self._current_vx = 0.0
@@ -396,29 +456,13 @@ class TargetTracker:
             raw_vx = math.copysign(self.min_vx, eff_err) + self.dist_kp * eff_err
             target_vx = max(-self.max_vx, min(self.max_vx, raw_vx))
 
-        # Giới hạn gia tốc (Slew-Rate Limiter) giúp lệnh vận tốc biến thiên mượt mà
-        dt = (
-            now - self._last_vx_time
-            if (self._last_vx_time is not None and now > self._last_vx_time)
-            else 0.0
-        )
-        self._last_vx_time = now
+        # Yaw-Priority Scaling: chỉ giảm tốc độ TIẾN khi mục tiêu còn lệch ngang lớn
+        # (giữ nguyên khả năng lùi an toàn khi người bước quá gần)
+        if target_vx > 0.0 and abs_yaw_err_px > 80.0:
+            scale = max(0.0, min(1.0, (180.0 - abs_yaw_err_px) / 100.0))
+            target_vx *= scale
 
-        if dt <= 0.0 or dt > 0.5:
-            self._current_vx = target_vx
-            return self._current_vx
-
-        delta_vx = target_vx - self._current_vx
-        is_braking = (abs(target_vx) < abs(self._current_vx)) or (target_vx * self._current_vx < 0.0)
-        rate_limit = self.max_vx_decel if is_braking else self.max_vx_accel
-        max_step = rate_limit * dt
-
-        if abs(delta_vx) > max_step:
-            self._current_vx += math.copysign(max_step, delta_vx)
-        else:
-            self._current_vx = target_vx
-
-        return self._current_vx
+        return self._slew_vx_to(target_vx, now)
 
     def update(
         self,
@@ -461,8 +505,8 @@ class TargetTracker:
 
         if target is None:
             elapsed = self.get_occlusion_elapsed(now=current_time)
-            # 1. Thử tự bắt lại mục tiêu nếu ByteTrack đổi ID
-            reacq = self._try_reacquire(detections, elapsed, frame, psi_capture)
+            # 1. Thử tự bắt lại mục tiêu nếu ByteTrack đổi ID (sau grace period chống ping-pong)
+            reacq = self._try_reacquire(detections, elapsed, current_time, frame, psi_capture)
             if reacq is not None:
                 old_id = self.locked_id
                 self.locked_id = reacq.track_id
@@ -472,8 +516,6 @@ class TargetTracker:
 
         if target is None:
             elapsed = self.get_occlusion_elapsed(now=current_time)
-            self._current_vx = 0.0
-            self._last_vx_time = current_time
 
             # 2. Quá lost_timeout -> tự động hủy khóa về IDLE
             if elapsed > self.lost_timeout:
@@ -481,14 +523,17 @@ class TargetTracker:
                 self.reset()
                 return ControlCommand(), None
 
+            # Phanh mượt vx về 0 theo max_vx_decel (không giật bậc thang)
+            vx_brake = self._slew_vx_to(0.0, current_time)
+
             # 3. COAST: giữ lệnh hướng về vị trí dự đoán và suy giảm dần về 0 (không giật on/off)
             if elapsed <= self.coast_timeout and self._theta_target is not None:
                 self.state = "COAST"
                 theta_pred = self._theta_target + self._omega_person * elapsed
                 psi_ref = (
                     psi_now
-                    if (self.latency_comp and psi_now is not None)
-                    else (psi_capture if (self.latency_comp and psi_capture is not None) else 0.0)
+                    if (self._theta_has_telem and psi_now is not None)
+                    else (psi_capture if (self._theta_has_telem and psi_capture is not None) else 0.0)
                 )
                 self.predicted_x_px = self.projector.bearing_to_px(theta_pred, psi_ref)
                 err_rad = wrap_angle_rad(theta_pred - psi_ref)
@@ -498,7 +543,7 @@ class TargetTracker:
                 decay = max(0.0, 1.0 - elapsed / max(1e-3, self.coast_timeout))
                 raw_yaw = max(-self.max_yaw_rate, min(self.max_yaw_rate, self.yaw_kp * eff_err * decay))
                 yaw_rate = self.yaw_slew.step(raw_yaw, now=current_time)
-                return ControlCommand(vx=0.0, vy=0.0, vz=0.0, yaw_rate=yaw_rate), None
+                return ControlCommand(vx=vx_brake, vy=0.0, vz=0.0, yaw_rate=yaw_rate), None
 
             # 4. SEARCH_HOLD: quá coast_timeout nhưng chưa quá lost_timeout -> giảm mượt về 0
             self.state = "SEARCH_HOLD"
@@ -507,18 +552,18 @@ class TargetTracker:
             if self._theta_target is not None:
                 psi_ref = (
                     psi_now
-                    if (self.latency_comp and psi_now is not None)
-                    else (psi_capture if (self.latency_comp and psi_capture is not None) else 0.0)
+                    if (self._theta_has_telem and psi_now is not None)
+                    else (psi_capture if (self._theta_has_telem and psi_capture is not None) else 0.0)
                 )
                 self.predicted_x_px = self.projector.bearing_to_px(self._theta_target, psi_ref)
             yaw_rate = self.yaw_slew.step(0.0, now=current_time)
-            return ControlCommand(vx=0.0, vy=0.0, vz=0.0, yaw_rate=yaw_rate), None
+            return ControlCommand(vx=vx_brake, vy=0.0, vz=0.0, yaw_rate=yaw_rate), None
 
         # --- TRẠNG THÁI TRACK ---
         self.state = "TRACK"
         self.last_seen_time = current_time
         self._last_height_px = target.height
-        self._coexisting_ids = {d.track_id for d in detections if d.track_id != target.track_id}
+        self._update_coexisting_ids(detections, exclude_id=target.track_id, now=current_time)
 
         if self.ref_height_px is None:
             self._calibrate_reference(
@@ -531,13 +576,18 @@ class TargetTracker:
         else:
             self._update_appearance(target, frame)
 
-        # Cập nhật góc phương vị thế giới của mục tiêu
+        # Cập nhật góc phương vị thế giới của mục tiêu (re-anchor sạch khi telemetry mới xuất hiện/mất)
         has_telem = self.latency_comp and psi_capture is not None
         psi_c = psi_capture if has_telem else 0.0
         theta_meas = self.projector.px_to_bearing(target.center[0], psi_c)
-        if self._theta_target is None or self._last_theta_time is None:
+        if (
+            self._theta_target is None
+            or self._last_theta_time is None
+            or has_telem != self._theta_has_telem
+        ):
             self._theta_target = theta_meas
             self._omega_person = 0.0
+            self._theta_has_telem = has_telem
         else:
             d_theta = wrap_angle_rad(theta_meas - self._theta_target)
             dt_obs = current_time - self._last_theta_time
@@ -565,9 +615,9 @@ class TargetTracker:
             raw_yaw = self.yaw_pid.compute(eff_err, now=current_time)
         yaw_rate = self.yaw_slew.step(raw_yaw, now=current_time)
 
-        # 2. Tính vận tốc Tiến/Lùi Vx (m/s) mượt và độ trễ thấp
+        # 2. Tính vận tốc Tiến/Lùi Vx (m/s) mượt, độ trễ thấp & có Yaw-Priority Scaling
         cur_h = self._compute_effective_height(target)
-        vx = self._compute_smooth_vx(cur_h, now=current_time)
+        vx = self._compute_smooth_vx(cur_h, now=current_time, abs_yaw_err_px=abs(eq_err_px))
 
         return ControlCommand(vx=vx, vy=0.0, vz=0.0, yaw_rate=yaw_rate), target
 

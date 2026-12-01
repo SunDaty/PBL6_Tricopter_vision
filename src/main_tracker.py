@@ -11,7 +11,7 @@ from camera import create_camera
 from config_loader import PROJECT_ROOT, load_config, resolve_project_path
 from detector import DetectedPerson, HumanDetector
 from mavlink_client import MAVLinkClient, VALID_CONTROL_METHODS
-from metrics import DebugMetrics
+from metrics import ClockSync, DebugMetrics
 from tracker import TargetTracker
 from visualizer import TelemetryStats, TrackingVisualizer
 
@@ -54,6 +54,7 @@ class DroneTrackerApp:
         self._latest_detections: list[DetectedPerson] = []
         self._latest_frame: Optional[np.ndarray] = None
         self._latest_psi_cap: Optional[float] = None
+        self._clock_sync = ClockSync()
 
         # 1. Kết nối MAVLink (Pixhawk 6C UART hoặc ArduPilot SITL UDP) + Telemetry ATTITUDE
         self.mavlink = MAVLinkClient(
@@ -69,19 +70,8 @@ class DroneTrackerApp:
             telemetry_enabled=bool(telem_cfg.get("enabled", True)),
             attitude_hz=int(telem_cfg.get("attitude_hz", 50)),
         )
-        if debug:
-            if debug_dir is None:
-                debug_dir = str(PROJECT_ROOT / "logs" / time.strftime("%Y%m%d_%H%M%S"))
-            self.metrics = DebugMetrics(
-                debug_dir,
-                deadband_px=float(trk_cfg["yaw_deadband_px"]),
-                hfov_deg=self.hfov_deg,
-                frame_width=self.frame_width,
-            )
-            self.mavlink.on_attitude = self.metrics.on_attitude
-            self.mavlink.clock_sync = self.metrics.clock_sync
-            print(f"[*] [DEBUG] Ghi metrics vào: {debug_dir}")
-        self.mavlink.connect()
+        # Luôn bật ClockSync cho bù độ trễ yaw (kể cả khi không bật --debug)
+        self.mavlink.clock_sync = self._clock_sync
 
         # 2. Khởi tạo Detector (YOLOv8n NCNN + ByteTrack bù ego-motion), TargetTracker & Visualizer
         model_path = resolve_project_path(det_cfg["model_dir"])
@@ -130,12 +120,32 @@ class DroneTrackerApp:
             reacquire_height_ratio=(float(h_ratio[0]), float(h_ratio[1])),
             reacquire_use_color_hist=bool(reacq_cfg.get("use_color_hist", True)),
             reacquire_hist_min_corr=float(reacq_cfg.get("hist_min_corr", 0.45)),
+            reacquire_grace_s=float(reacq_cfg.get("grace_s", 0.08)),
             single_person_fallback=bool(reacq_cfg.get("single_person_fallback", True)),
         )
+
+        if debug:
+            if debug_dir is None:
+                debug_dir = str(PROJECT_ROOT / "logs" / time.strftime("%Y%m%d_%H%M%S"))
+            self.metrics = DebugMetrics(
+                debug_dir,
+                deadband_px=self.tracker.yaw_deadband_px,
+                settle_px=self.tracker.yaw_deadband_exit_px,
+                hfov_deg=self.hfov_deg,
+                frame_width=self.frame_width,
+                clock_sync=self._clock_sync,
+            )
+            self.mavlink.on_attitude = self.metrics.on_attitude
+            print(f"[*] [DEBUG] Ghi metrics vào: {debug_dir}")
+
+        self.mavlink.connect()
+        self._was_guided = self.mavlink.is_guided
+
         self.visualizer = TrackingVisualizer(
             frame_width=self.frame_width,
             frame_height=self.frame_height,
             yaw_deadband_px=self.tracker.yaw_deadband_px,
+            yaw_deadband_exit_px=self.tracker.yaw_deadband_exit_px,
             terminal_log_interval=float(loop_cfg.get("terminal_log_interval", 0.0)),
             hud_mode=str(loop_cfg.get("hud_mode", "minimal")),
         )
@@ -217,7 +227,7 @@ class DroneTrackerApp:
         self._print_startup_summary()
         if not self.headless:
             print("    - Click chuột trái vào người trên cửa sổ Camera để chọn mục tiêu và bay theo.")
-            print("    - Nhấn 'q' để dừng drone (Hover) và thoát.")
+            print("    - Phím tắt: 'r' hủy khóa (Hover) | 'h' đổi HUD | 'd' bật/tắt Debug | 'q' thoát.")
             cv2.namedWindow(WINDOW_NAME)
             cv2.setMouseCallback(WINDOW_NAME, self._on_mouse_click)
 
@@ -226,6 +236,15 @@ class DroneTrackerApp:
         try:
             while True:
                 self.mavlink.send_heartbeat_if_needed()
+
+                # Reset bộ giới hạn gia tốc yaw khi drone vừa chuyển vào chế độ GUIDED
+                cur_guided = self.mavlink.is_guided
+                if cur_guided and not self._was_guided:
+                    with self._tracker_lock:
+                        self.tracker.yaw_slew.reset(0.0)
+                        self.tracker.yaw_pid.reset()
+                    print(f"[*] [MODE] Đã chuyển sang {self.mavlink.flight_mode} -> reset trạng thái lệnh yaw.")
+                self._was_guided = cur_guided
 
                 frame = self.camera.read_frame()
                 if frame is None:
@@ -255,7 +274,7 @@ class DroneTrackerApp:
                 psi_now = self.mavlink.yaw_history.latest(infer_end)
                 with self._tracker_lock:
                     self._latest_detections = detections
-                    self._latest_frame = frame
+                    self._latest_frame = frame  # Luôn giữ frame gốc sạch (không bị HUD vẽ đè)
                     self._latest_psi_cap = psi_cap
                     cmd, active_target = self.tracker.update(
                         detections,
@@ -275,9 +294,10 @@ class DroneTrackerApp:
                     reacquired = self.tracker.last_reacquired
                     lost_id = self.tracker.last_lost_id
                     pred_x_px = self.tracker.predicted_x_px
+                    in_deadband = self.tracker.yaw_deadband.in_deadband
 
                 # 3. Gửi lệnh tới Pixhawk 6C / ArduPilot SITL ngay lập tức
-                t_cmd_sent = self.mavlink.send_control_command(cmd)
+                t_cmd_sent = self.mavlink.send_control_command(cmd, active=(locked_id is not None))
 
                 # Log sự kiện rời rạc (không in lặp mỗi frame khi đang bay)
                 if reacquired is not None:
@@ -305,12 +325,17 @@ class DroneTrackerApp:
                         err_deg_now=err_deg_now,
                         psi_cap_deg=math.degrees(psi_cap) if psi_cap is not None else None,
                         reacq_flag=(reacquired is not None),
+                        cur_h_px=cur_h,
+                        ref_h_px=ref_h,
+                        pitch_att_deg=self.mavlink.last_pitch_deg,
                     )
                     if need_draw and self.visualizer.hud_mode == "full" and self.show_debug:
                         debug_lines = self.metrics.hud_lines()
 
                 self._frame_idx += 1
 
+                # BUG-1 fix: chỉ copy ảnh khi thực sự cần vẽ HUD, giữ self._latest_frame gốc sạch
+                display_frame = frame
                 if need_draw or self.visualizer.terminal_log_interval > 0.0:
                     stats = TelemetryStats(
                         fps=fps,
@@ -330,21 +355,35 @@ class DroneTrackerApp:
                         error_deg_now=err_deg_now,
                         reacquire_count=reacq_count,
                         predicted_x_px=pred_x_px,
+                        in_deadband=in_deadband,
+                        flight_mode=self.mavlink.flight_mode,
+                        is_armed=self.mavlink.is_armed,
                     )
                     self.visualizer.log_to_terminal(stats)
                     if need_draw:
-                        self.visualizer.draw_hud(frame, detections, stats)
+                        display_frame = frame.copy()
+                        self.visualizer.draw_hud(display_frame, detections, stats)
 
                 if need_web:
-                    self.web_server.publish_frame(frame)
+                    self.web_server.publish_frame(display_frame)
 
                 if not self.headless:
-                    cv2.imshow(WINDOW_NAME, frame)
+                    cv2.imshow(WINDOW_NAME, display_frame)
                     key = cv2.waitKey(1) & 0xFF
                     if key == ord("q"):
                         break
-                    if key == ord("d") and self.metrics is not None:
+                    elif key == ord("r"):
+                        self._reset_target()
+                    elif key == ord("h"):
+                        modes = ("full", "minimal", "off")
+                        next_idx = (modes.index(self.visualizer.hud_mode) + 1) % len(modes)
+                        self.visualizer.hud_mode = modes[next_idx]
+                        print(f"[*] Chế độ HUD: {self.visualizer.hud_mode}")
+                    elif key == ord("d") and self.metrics is not None:
                         self.show_debug = not self.show_debug
+                        if self.show_debug and self.visualizer.hud_mode != "full":
+                            self.visualizer.hud_mode = "full"
+                        print(f"[*] Bảng Debug: {'BẬT' if self.show_debug else 'TẮT'}")
 
                 if self.min_frame_interval > 0.0:
                     elapsed = time.monotonic() - loop_start

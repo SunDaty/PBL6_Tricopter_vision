@@ -1,10 +1,22 @@
-# Cấu hình mô phỏng Gazebo + ArduPilot SITL
+# CẤU HÌNH MÔ PHỎNG (Gazebo + ArduPilot SITL)
+# Chạy: python3 main.py --sim [--debug]
+
 mode: sim
+
+frame:
+  hfov: 80.0                   # Của RPi5 = 66.0°)
 
 camera:
   topic: /camera/image_raw
   fps: 30
   rotate_180: false
+
+detector:
+  ncnn_threads: 4              # Laptop dùng 4 luồng cho FPS cao (RPi 5 giữ 2 luồng)
+
+tracker:
+  min_vx: 0 #0.15
+  max_vx: 0 #1.0
 
 mavlink:
   conn_str: udpin:0.0.0.0:14550
@@ -21,3 +33,5 @@ loop:
   target_fps: 30.0
   headless: false
   auto_lock: false
+  hud_mode: full             
+  terminal_log_interval: 0.0

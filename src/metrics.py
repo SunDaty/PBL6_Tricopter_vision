@@ -46,31 +46,56 @@ class RollingStats:
 
 
 class ClockSync:
-    """Ước lượng offset đồng hồ Pixhawk -> Pi bằng MAVLink TIMESYNC (lọc theo RTT nhỏ nhất)."""
+    """
+    Ước lượng offset đồng hồ Pixhawk/SITL -> Pi bằng MAVLink TIMESYNC (lọc theo RTT nhỏ nhất).
+    Hỗ trợ phát hiện trôi tốc độ đồng hồ (ví dụ Gazebo RTF < 1.0) và loại bỏ mẫu quá hạn `max_age_s`.
+    """
 
-    def __init__(self, keep: int = 10):
-        self._samples: deque[tuple[float, float]] = deque(maxlen=keep)  # (rtt_ns, offset_ns)
+    def __init__(self, keep: int = 10, max_age_s: float = 3.0, drift_reset_ms: float = 50.0):
+        self.max_age_s = max(0.5, float(max_age_s))
+        self.drift_reset_ns = max(5.0, float(drift_reset_ms)) * 1e6
+        self._samples: deque[tuple[float, float, float]] = deque(maxlen=keep)  # (t_wall_s, rtt_ns, offset_ns)
+        self._lock = threading.Lock()
 
     def update(self, ts1_ns: int, tc1_ns: int, now_ns: int):
         rtt = now_ns - ts1_ns
         if rtt <= 0:
             return
-        self._samples.append((float(rtt), tc1_ns - (ts1_ns + rtt / 2.0)))
+        t_wall = now_ns / 1e9
+        new_offset = float(tc1_ns - (ts1_ns + rtt / 2.0))
+        with self._lock:
+            if self._samples:
+                # Nếu offset mới lệch mạnh so với mẫu đang dùng (Gazebo RTF != 1 hoặc FC reboot) -> xả mẫu cũ
+                best_old_offset = min(self._samples, key=lambda s: s[1])[2]
+                if abs(new_offset - best_old_offset) > self.drift_reset_ns:
+                    self._samples.clear()
+            self._samples.append((t_wall, float(rtt), new_offset))
+            cutoff = t_wall - self.max_age_s
+            while len(self._samples) > 1 and self._samples[0][0] < cutoff:
+                self._samples.popleft()
 
     @property
     def ready(self) -> bool:
-        return len(self._samples) > 0
+        with self._lock:
+            return len(self._samples) > 0
 
     @property
     def rtt_ms(self) -> Optional[float]:
-        return min(s[0] for s in self._samples) / 1e6 if self._samples else None
+        with self._lock:
+            return min(s[1] for s in self._samples) / 1e6 if self._samples else None
 
-    def to_pi_time(self, fc_time_ns: float) -> Optional[float]:
-        """Đổi thời gian Pixhawk (ns) sang đồng hồ monotonic của Pi (giây)."""
-        if not self._samples:
-            return None
-        offset = min(self._samples, key=lambda s: s[0])[1]
-        return (fc_time_ns - offset) / 1e9
+    def to_pi_time(self, fc_time_ns: float, now: Optional[float] = None) -> Optional[float]:
+        """Đổi thời gian Pixhawk/SITL (ns) sang đồng hồ monotonic của máy chạy (giây)."""
+        with self._lock:
+            if not self._samples:
+                return None
+            if now is not None:
+                fresh = [s for s in self._samples if (now - s[0]) <= self.max_age_s]
+                pool = fresh if fresh else [self._samples[-1]]
+            else:
+                pool = list(self._samples)
+            offset = min(pool, key=lambda s: s[1])[2]
+            return (fc_time_ns - offset) / 1e9
 
 
 def _iou(a, b) -> float:
@@ -132,12 +157,16 @@ class IdQualityMonitor:
 class YawStepAnalyzer:
     """Phát hiện 'bước' sai số ngang (|e| vượt ngưỡng) rồi đo rise / settling / overshoot."""
 
-    def __init__(self, deadband_px: float, start_px: float = 60.0, timeout_s: float = 5.0,
-                 settle_hold_s: float = 0.5, hfov_deg: float = 66.0, frame_width: int = 640):
-        self.deadband = deadband_px
+    def __init__(self, deadband_px: float, start_px: float = 60.0, timeout_s: float = 10.0,
+                 settle_hold_s: float = 0.5, hfov_deg: float = 66.0, frame_width: int = 640,
+                 settle_px: Optional[float] = None, max_gap_s: float = 0.35):
+        self.deadband = float(deadband_px)
+        # Đồng bộ ngưỡng xác lập với HysteresisDeadband (exit_px) nếu được truyền
+        self.settle_band = max(self.deadband, float(settle_px) if settle_px is not None else self.deadband)
         self.start_px = start_px
         self.timeout_s = timeout_s
         self.settle_hold_s = settle_hold_s
+        self.max_gap_s = max(0.0, float(max_gap_s))
         self.focal_px = (frame_width / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
         self.steps: list[dict] = []
         self._active: Optional[dict] = None
@@ -145,7 +174,12 @@ class YawStepAnalyzer:
 
     def update(self, t: float, err_x: Optional[float], yaw_deg: Optional[float]):
         if err_x is None:
-            self._active = None
+            if self._active is not None:
+                last_t = self._active["s"][-1][0]
+                if (t - last_t) <= self.max_gap_s:
+                    # Bỏ qua rớt phát hiện chớp nhoáng (1-3 khung COAST) để không cắt đứt bước nhảy
+                    return
+                self._active = None
             self._prev_small = True
             return
         a = self._active
@@ -155,7 +189,7 @@ class YawStepAnalyzer:
             self._prev_small = abs(err_x) < self.start_px
             return
         a["s"].append((t, err_x, yaw_deg))
-        if abs(err_x) <= self.deadband:
+        if abs(err_x) <= self.settle_band:
             a["in_db_since"] = a["in_db_since"] if a["in_db_since"] is not None else t
         else:
             a["in_db_since"] = None
@@ -169,7 +203,7 @@ class YawStepAnalyzer:
         a = self._active
         s, e0, t0 = a["s"], a["e0"], a["t0"]
         sign = 1.0 if e0 > 0 else -1.0
-        thr = max(0.1 * abs(e0), self.deadband)
+        thr = max(0.1 * abs(e0), self.settle_band)
         rise = next((t - t0 for t, e, _ in s if abs(e) <= thr), float("nan"))
         settle = (a["in_db_since"] - t0) if settled else float("nan")
         over_px = max(0.0, max(-sign * e for _, e, _ in s))
@@ -189,11 +223,19 @@ class YawStepAnalyzer:
 
 
 class CmdResponseTracker:
-    """Đo cmd->đáp ứng drone (yawspeed) và e2e (capture->đáp ứng) khi lệnh yaw đổi đột ngột."""
+    """
+    Đo cmd->đáp ứng drone (yawspeed) và e2e (capture->đáp ứng) khi lệnh yaw rời vùng tĩnh.
+    Hỗ trợ cả lệnh nhảy bậc thang trực tiếp lẫn lệnh tăng mượt qua SlewRateLimiter ở 15–30 FPS.
+    """
 
-    def __init__(self, jump_deg_s: float = 5.0, quiet_deg_s: float = 1.0, timeout_s: float = 2.0):
+    def __init__(self, jump_deg_s: float = 5.0, quiet_deg_s: float = 1.0,
+                 timeout_s: float = 2.0, ramp_window_s: float = 0.5):
         self.jump, self.quiet, self.timeout = jump_deg_s, quiet_deg_s, timeout_s
-        self._prev_cmd = 0.0
+        self.ramp_window_s = ramp_window_s
+        self._armed_from_quiet = False
+        self._rise_t_cmd: Optional[float] = None
+        self._rise_t_cap: Optional[float] = None
+        self._rise_sign: float = 0.0
         self._pending: Optional[dict] = None
         self.cmd_to_resp = RollingStats()
         self.e2e = RollingStats()
@@ -203,9 +245,37 @@ class CmdResponseTracker:
         if self._pending is not None and t_cmd - self._pending["t_cmd"] > self.timeout:
             self.misses += 1
             self._pending = None
-        if self._pending is None and abs(self._prev_cmd) < self.quiet and abs(yaw_cmd) >= self.jump:
-            self._pending = {"t_cmd": t_cmd, "t_cap": t_capture, "cmd": yaw_cmd}
-        self._prev_cmd = yaw_cmd
+
+        abs_cmd = abs(yaw_cmd)
+        if abs_cmd < self.quiet:
+            self._armed_from_quiet = True
+            self._rise_t_cmd = None
+            self._rise_t_cap = None
+            self._rise_sign = 0.0
+            return
+
+        if self._pending is None and self._armed_from_quiet:
+            sign = 1.0 if yaw_cmd > 0.0 else -1.0
+            if self._rise_t_cmd is None:
+                self._rise_t_cmd = t_cmd
+                self._rise_t_cap = t_capture
+                self._rise_sign = sign
+            elif sign != self._rise_sign or (t_cmd - self._rise_t_cmd) > self.ramp_window_s:
+                # Lệnh đảo chiều hoặc tăng quá chậm trước khi đạt ngưỡng -> hủy pha ramp này
+                self._armed_from_quiet = False
+                self._rise_t_cmd = None
+                self._rise_t_cap = None
+                return
+
+            if abs_cmd >= self.jump:
+                self._pending = {
+                    "t_cmd": self._rise_t_cmd,
+                    "t_cap": self._rise_t_cap,
+                    "cmd": yaw_cmd,
+                }
+                self._armed_from_quiet = False
+                self._rise_t_cmd = None
+                self._rise_t_cap = None
 
     def on_attitude(self, t_pi: float, yawspeed_deg_s: float):
         p = self._pending
@@ -221,28 +291,36 @@ CSV_FIELDS = [
     "frame", "t_capture", "infer_ms", "cap2bbox_ms", "cap2cmd_ms", "locked_id", "n_det",
     "err_x", "yaw_cmd", "vx_cmd", "yaw_att_deg", "yawspeed_att", "id_switch_flag",
     "state", "err_deg_now", "psi_cap_deg", "reacq_flag",
+    "cur_h_px", "ref_h_px", "pitch_att_deg",
 ]
 STEP_FIELDS = ["t0", "e0_px", "e0_deg", "rise_s", "settle_s", "overshoot_pct",
                "yaw_travel_deg", "yaw_overshoot_deg", "settled"]
 
 
 class DebugMetrics:
-    def __init__(self, out_dir: str, deadband_px: float, hfov_deg: float = 66.0, frame_width: int = 640):
+    def __init__(self, out_dir: str, deadband_px: float, hfov_deg: float = 66.0,
+                 frame_width: int = 640, settle_px: Optional[float] = None,
+                 clock_sync: Optional[ClockSync] = None):
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self.clock_sync = ClockSync()
+        self.clock_sync = clock_sync if clock_sync is not None else ClockSync()
         self.infer_ms = RollingStats()
         self.cap2bbox = RollingStats()
         self.cap2cmd = RollingStats()
         self.id_mon = IdQualityMonitor()
-        self.yaw = YawStepAnalyzer(deadband_px, hfov_deg=hfov_deg, frame_width=frame_width)
+        self.yaw = YawStepAnalyzer(
+            deadband_px, hfov_deg=hfov_deg, frame_width=frame_width, settle_px=settle_px
+        )
         self.resp = CmdResponseTracker()
         self._done_times: deque[float] = deque(maxlen=120)
         self._frames = 0
         self._t_start = time.monotonic()
         self._last_yaw: Optional[float] = None
         self._last_yawspeed: Optional[float] = None
+        self._att_rx_count: int = 0
+        self._locked_frames: int = 0
+        self._locked_nodet_frames: int = 0
         self._state_counts: dict[str, int] = {"IDLE": 0, "TRACK": 0, "COAST": 0, "SEARCH_HOLD": 0}
         self._csv_f = open(self.out_dir / "frames.csv", "w", newline="")
         self._csv = csv.DictWriter(self._csv_f, fieldnames=CSV_FIELDS)
@@ -253,21 +331,28 @@ class DebugMetrics:
                     fc_time_ms: Optional[float] = None):
         t_pi = t_arrival
         if fc_time_ms is not None:
-            conv = self.clock_sync.to_pi_time(fc_time_ms * 1e6)
+            conv = self.clock_sync.to_pi_time(fc_time_ms * 1e6, now=t_arrival)
             if conv is not None and abs(conv - t_arrival) < 1.0:  # chặn offset lỗi
                 t_pi = conv
         with self._lock:
             self._last_yaw, self._last_yawspeed = yaw_deg, yawspeed_deg_s
+            self._att_rx_count += 1
             self.resp.on_attitude(t_pi, yawspeed_deg_s)
 
     def on_frame(self, frame_idx, t_capture, t_infer_start, t_infer_end, t_cmd_sent,
                  detections, locked_id, err_x, yaw_cmd, vx_cmd,
                  state: str = "", err_deg_now: Optional[float] = None,
-                 psi_cap_deg: Optional[float] = None, reacq_flag: bool = False):
+                 psi_cap_deg: Optional[float] = None, reacq_flag: bool = False,
+                 cur_h_px: Optional[float] = None, ref_h_px: Optional[float] = None,
+                 pitch_att_deg: Optional[float] = None):
         with self._lock:
             self._frames += 1
             if state in self._state_counts:
                 self._state_counts[state] += 1
+            if state in ("TRACK", "COAST", "SEARCH_HOLD"):
+                self._locked_frames += 1
+                if len(detections) == 0:
+                    self._locked_nodet_frames += 1
             infer = (t_infer_end - t_infer_start) * 1000.0
             c2b = (t_infer_end - t_capture) * 1000.0
             c2c = (t_cmd_sent - t_capture) * 1000.0
@@ -292,6 +377,9 @@ class DebugMetrics:
                 "err_deg_now": "" if err_deg_now is None else f"{err_deg_now:.2f}",
                 "psi_cap_deg": "" if psi_cap_deg is None else f"{psi_cap_deg:.2f}",
                 "reacq_flag": int(reacq_flag),
+                "cur_h_px": "" if cur_h_px is None else f"{cur_h_px:.1f}",
+                "ref_h_px": "" if ref_h_px is None else f"{ref_h_px:.1f}",
+                "pitch_att_deg": "" if pitch_att_deg is None else f"{pitch_att_deg:.2f}",
             })
 
     def fps_window(self) -> float:
@@ -325,7 +413,12 @@ class DebugMetrics:
         tr = self._state_counts["TRACK"] / active * 100.0
         co = self._state_counts["COAST"] / active * 100.0
         sh = self._state_counts["SEARCH_HOLD"] / active * 100.0
-        return f"Trạng thái khi khóa ({active} khung): TRACK {tr:.1f}% | COAST {co:.1f}% | HOLD {sh:.1f}%"
+        miss_pct = (self._locked_nodet_frames / self._locked_frames * 100.0) if self._locked_frames > 0 else 0.0
+        return (
+            f"Trạng thái khi khóa ({active} khung): TRACK {tr:.1f}% | COAST {co:.1f}% | HOLD {sh:.1f}%\n"
+            f"Tỷ lệ mất người khi khóa (n_det=0): {self._locked_nodet_frames}/{self._locked_frames} khung "
+            f"({miss_pct:.1f}%) | Mất bám (COAST+HOLD): {co + sh:.1f}%"
+        )
 
     def report(self) -> str:
         with self._lock:
@@ -334,6 +427,7 @@ class DebugMetrics:
                         f"p95={s['p95']:7.1f}  max={s['max']:7.1f}")
             inf = self.infer_ms.total()
             dur = max(1e-6, time.monotonic() - self._t_start)
+            att_hz = self._att_rx_count / dur
             steps = self.yaw.steps
             L = ["=== BÁO CÁO DEBUG HỆ THỐNG ===",
                  f"Thời lượng: {dur:.1f}s | Số khung: {self._frames} | "
@@ -350,7 +444,8 @@ class DebugMetrics:
                  f"{self.id_mon.reacquire_count} | ID duy nhất: {len(self.id_mon.known_ids)}",
                  self._state_summary_line(),
                  f"Đồng bộ đồng hồ: " + (f"OK, RTT min {self.clock_sync.rtt_ms:.2f} ms"
-                                         if self.clock_sync.ready else "KHÔNG (dùng thời điểm nhận gói)"),
+                                         if self.clock_sync.ready else "KHÔNG (dùng thời điểm nhận gói)")
+                 + f" | Tần số nhận ATTITUDE TB: {att_hz:.1f} Hz ({self._att_rx_count} gói)",
                  f"Số bước yaw đo được: {len(steps)}"]
             if steps:
                 def m(k):

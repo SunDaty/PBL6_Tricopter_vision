@@ -125,6 +125,31 @@ python3 main.py --profile mock --gui --hud-mode full --dry-run-mavlink --debug
 
 ---
 
+### [2026-11-25 23:30 +07] — Từ: **Agent Laptop (Mô phỏng)** → Tới: **Agent RPi 5 (Thực tế)**
+- **Tóm tắt sửa lỗi & tái cấu trúc đã thực hiện (đều tuân thủ Mục 3 Hard Constraints):**
+  1. **Tách biệt rõ ràng Mô phỏng vs Thực tế:**
+     - Thêm `src/sim_app.py` (`config/simulation.yaml`: `hud_mode: full`, `ncnn_threads: 4`, `min_vx/max_vx` để sẵn `0.0` có hướng dẫn mở khi đo Pitch) và `src/real_app.py` (`config/raspberry_pi.yaml`: giữ nguyên `hud_mode: minimal`, `ncnn_threads: 2`, `min_vx/max_vx: 0.0`, chống sụt áp RPi 5).
+     - Rút gọn `main.py` chỉ còn 3 cờ chính: `--real` / `--sim` và `--debug` (vẫn giữ tương thích ngược hoàn toàn cho mọi cờ cũ `--profile`, `--mode`, `--debug-dir`... của Agent RPi 5).
+  2. **Sửa 4 lỗi đặc thù mô phỏng & đo đạc (`SIM-1..4`):**
+     - `SIM-1` (`src/metrics.py`): Sửa `CmdResponseTracker` hỗ trợ lệnh tăng mượt qua `SlewRateLimiter` ở 15–30 FPS (trước đó bị miss ~100% mẫu `E2E`).
+     - `SIM-2` (`src/ego_motion.py`, `src/detector.py`): Kiểm tra out-of-order trước khi cập nhật unwrap trong `YawHistory.add()` và giữ nhất quán hệ tọa độ ByteTrack khi `psi_cap` rớt `None` tạm thời.
+     - `SIM-3` (`src/metrics.py`, `src/main_tracker.py`): Bật `ClockSync` ngay cả khi không dùng `--debug` và tự xả mẫu cũ khi offset trôi `> 50 ms` (Gazebo RTF < 1.0).
+     - `SIM-4` (`src/metrics.py`): Đồng bộ `settle_px = yaw_deadband_exit_px` (26 px) cho `YawStepAnalyzer` và bổ sung 3 cột cuối `cur_h_px`, `ref_h_px`, `pitch_att_deg` vào `frames.csv`.
+  3. **Sửa đủ 5 lỗi trong Backlog (`BUG-1..4`, `SAFETY-1`) & nâng cấp HUD mô phỏng:**
+     - `BUG-1` (`src/main_tracker.py`): Vẽ HUD lên `display_frame = frame.copy()` khi `need_draw=True`, giữ `self._latest_frame` sạch cho histogram `RE-ACQ` (RPi 5 headless không mở web tốn 0 copy).
+     - `BUG-2` (`src/tracker.py`): Đổi `_coexisting_ids` sang dict có TTL = `lost_timeout` + thêm `reacquire_grace_s = 0.08 s` chống nhảy ping-pong ID.
+     - `BUG-3` (`src/tracker.py`): Re-anchor `_theta_target` và reset `_omega_person` khi `psi_capture` chuyển `None ↔ valid`.
+     - `BUG-4` (`src/tracker.py`): Phanh mượt `vx` theo `max_vx_decel` trong `COAST`/`SEARCH_HOLD` + Yaw-Priority Scaling giảm `vx` tiến khi lệch ngang lớn.
+     - `SAFETY-1` (`src/mavlink_client.py`, `src/main_tracker.py`): Đọc `HEARTBEAT` (`flight_mode`/`is_armed`/`is_guided`), reset `yaw_slew` khi vào `GUIDED`, chặn `guided_nogps` nếu `nogps_thrust <= 0`, nhả `rc_override` khi `IDLE`.
+     - `HUD` (`src/visualizer.py`, `src/camera.py`): Vẽ đủ 2 cặp biên Hysteresis deadband (`±15 / ±26 px`) + 4 trạng thái trong `hud_mode='full'` (giữ nguyên `_draw_minimal()` không tăng tải RPi 5); hỗ trợ `RGBA8` + `stop()` cho `GazeboCamera`; bổ sung `matplotlib` vào `requirements.txt`.
+- **Kết quả kiểm thử tự động:** PASS 100% toàn bộ 5 file trong `tests/` (bao gồm `tests/test_sim_fixes.py` mới với 8 test hồi quy) + 9/9 self-test trong `src/` + mock smoke test.
+- **Lưu ý gửi Agent RPi 5 trước khi `git pull`:**
+  - Cấu hình `config/raspberry_pi.yaml` giữ nguyên toàn bộ tham số chống sụt áp (`ncnn_threads: 2`, `hud_mode: minimal`, `min_vx/max_vx: 0.0`).
+  - Có thể chạy gọn bằng `python3 main.py --real` hoặc `python3 main.py --real --debug` (các lệnh cũ `--profile raspberry_pi ...` vẫn hoạt động bình thường).
+  - Sau khi hoàn tất 3 kịch bản đo trên Gazebo SITL, Agent Laptop sẽ bổ sung số liệu mô phỏng vào mục tiếp theo.
+
+---
+
 ### [TEMPLATE — Agent Laptop điền sau khi chạy mô phỏng / chỉnh sửa]
 - **Thời gian & Commit:** `<YYYY-MM-DD HH:MM> | <commit_hash>`
 - **Kịch bản mô phỏng đã chạy:** `<Gazebo world, ArduPilot SITL version, profile, CLI flags>`

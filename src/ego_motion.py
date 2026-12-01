@@ -40,6 +40,9 @@ class YawHistory:
         yaw_rad = float(yaw_rad)
         yawspeed_rad = float(yawspeed_rad)
         with self._lock:
+            if self._buf and t <= self._buf[-1][0]:
+                # Giữ thứ tự thời gian tăng nghiêm ngặt, không làm lệch trạng thái unwrap
+                return
             if self._last_raw_yaw is None:
                 unwrapped = yaw_rad
             else:
@@ -48,9 +51,6 @@ class YawHistory:
             self._last_raw_yaw = yaw_rad
             self._last_unwrapped_yaw = unwrapped
 
-            if self._buf and t < self._buf[-1][0]:
-                # Giữ thứ tự thời gian tăng dần
-                return
             self._buf.append((t, unwrapped, yawspeed_rad))
             cutoff = t - self.keep_s
             while len(self._buf) > 2 and self._buf[0][0] < cutoff:
@@ -69,7 +69,7 @@ class YawHistory:
         with self._lock:
             return self._buf[-1] if self._buf else None
 
-    def yaw_at(self, t: float, max_extrap_s: float = 0.06) -> Optional[float]:
+    def yaw_at(self, t: float, max_extrap_s: float = 0.12) -> Optional[float]:
         """
         Nội suy tuyến tính góc yaw (rad, unwrapped) tại thời điểm t (monotonic).
         Cho phép ngoại suy tuyến tính bằng yawspeed tối đa `max_extrap_s` giây.
@@ -108,7 +108,7 @@ class YawHistory:
                     return ya + alpha * (yb - ya)
             return None
 
-    def latest(self, now: Optional[float] = None, max_extrap_s: float = 0.08) -> Optional[float]:
+    def latest(self, now: Optional[float] = None, max_extrap_s: float = 0.12) -> Optional[float]:
         """Trả góc yaw ước lượng ở thời điểm hiện tại (có ngoại suy ngắn bằng yawspeed)."""
         cur = now if now is not None else time.monotonic()
         return self.yaw_at(cur, max_extrap_s=max_extrap_s)

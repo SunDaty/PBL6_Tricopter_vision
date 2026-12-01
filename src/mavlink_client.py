@@ -3,6 +3,7 @@ import argparse
 import math
 import threading
 import time
+from typing import Optional
 from pymavlink import mavutil
 
 from controller import ControlCommand
@@ -68,6 +69,14 @@ class MAVLinkClient:
         # Lịch sử góc Yaw (rad, unwrapped) phục vụ bù chuyển động & bù độ trễ
         self.yaw_history = YawHistory(keep_s=3.0)
 
+        # Trạng thái bay đọc từ HEARTBEAT & góc Pitch từ ATTITUDE (thread-safe)
+        self._state_lock = threading.Lock()
+        self._is_armed: bool = False
+        self._flight_mode: str = "UNKNOWN"
+        self._last_pitch_deg: Optional[float] = None
+        self._warned_nogps_zero = False
+        self._rc_override_active = False
+
         # Debug: callback(t_arrival, yaw_deg, yawspeed_deg_s, fc_time_ms) và ClockSync (metrics.py)
         self.on_attitude = None
         self.clock_sync = None
@@ -76,41 +85,103 @@ class MAVLinkClient:
         self._sim_yaw = 0.0
         self._last_timesync = 0.0
 
-    def _start_reader(self):
-        """Luồng nền đọc ATTITUDE (50 Hz mặc định) & TIMESYNC phục vụ điều khiển bù trễ và đo đáp ứng."""
-        if self.master is None or (not self.telemetry_enabled and self.on_attitude is None):
+        # Giám sát tần số nhận gói ATTITUDE thực tế để tự khôi phục nếu SITL/MAVProxy ghi đè streamrate
+        self._att_win_count: int = 0
+        self._att_win_start: float = self._start_time
+        self._last_att_hz: float = 0.0
+        self._last_att_rate_req: float = 0.0
+        self._att_rate_reasserts: int = 0
+
+    @property
+    def is_armed(self) -> bool:
+        with self._state_lock:
+            return self._is_armed
+
+    @property
+    def flight_mode(self) -> str:
+        with self._state_lock:
+            return self._flight_mode
+
+    @property
+    def is_guided(self) -> bool:
+        with self._state_lock:
+            return self._flight_mode in ("GUIDED", "GUIDED_NOGPS")
+
+    @property
+    def last_pitch_deg(self) -> Optional[float]:
+        with self._state_lock:
+            return self._last_pitch_deg
+
+    @property
+    def attitude_rx_hz(self) -> float:
+        with self._state_lock:
+            return self._last_att_hz
+
+    def _request_attitude_rate(self, now: Optional[float] = None):
+        """Yêu cầu ArduPilot/Pixhawk gửi ATTITUDE theo attitude_hz (MAV_CMD_SET_MESSAGE_INTERVAL=511, msg=30)."""
+        if self.dry_run or self.master is None:
             return
-        # Yêu cầu ATTITUDE theo attitude_hz (MAV_CMD_SET_MESSAGE_INTERVAL = 511, msg id ATTITUDE = 30)
         self.master.mav.command_long_send(
             self.master.target_system, self.master.target_component,
             511, 0, 30, int(1e6 / self.attitude_hz), 0, 0, 0, 0, 0,
         )
+        self._last_att_rate_req = now if now is not None else time.monotonic()
+
+    def _update_heartbeat_state(self, msg):
+        if self.master is not None and msg.get_srcSystem() != self.master.target_system:
+            return
+        armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+        try:
+            mode_str = str(mavutil.mode_string_v10(msg))
+        except Exception:
+            mode_str = str(getattr(msg, "custom_mode", "UNKNOWN"))
+        with self._state_lock:
+            self._is_armed = armed
+            self._flight_mode = mode_str
+
+    def _start_reader(self):
+        """Luồng nền đọc ATTITUDE (50 Hz mặc định), HEARTBEAT & TIMESYNC phục vụ điều khiển và đo đáp ứng."""
+        if self.master is None or (not self.telemetry_enabled and self.on_attitude is None):
+            return
+        now = time.monotonic()
+        with self._state_lock:
+            self._att_win_count = 0
+            self._att_win_start = now
+        self._request_attitude_rate(now=now)
         self._reader = threading.Thread(target=self._reader_loop, daemon=True)
         self._reader.start()
 
     def _reader_loop(self):
         while not self._stop_reader.is_set() and self.master is not None:
             try:
-                msg = self.master.recv_match(type=["ATTITUDE", "TIMESYNC"], blocking=True, timeout=0.1)
+                msg = self.master.recv_match(
+                    type=["ATTITUDE", "TIMESYNC", "HEARTBEAT"], blocking=True, timeout=0.1
+                )
             except Exception:
                 continue
             if msg is None:
                 continue
             now = time.monotonic()
-            if msg.get_type() == "ATTITUDE":
+            mtype = msg.get_type()
+            if mtype == "ATTITUDE":
                 t_sample = now
                 if self.clock_sync is not None:
-                    conv = self.clock_sync.to_pi_time(float(msg.time_boot_ms) * 1e6)
+                    conv = self.clock_sync.to_pi_time(float(msg.time_boot_ms) * 1e6, now=now)
                     if conv is not None and abs(conv - now) < 0.25:
                         t_sample = conv
                 self.yaw_history.add(t_sample, float(msg.yaw), float(msg.yawspeed))
+                with self._state_lock:
+                    self._last_pitch_deg = math.degrees(float(msg.pitch))
+                    self._att_win_count += 1
                 if self.on_attitude is not None:
                     self.on_attitude(
                         now, math.degrees(msg.yaw), math.degrees(msg.yawspeed), float(msg.time_boot_ms)
                     )
-            elif msg.get_type() == "TIMESYNC" and self.clock_sync is not None:
+            elif mtype == "TIMESYNC" and self.clock_sync is not None:
                 if msg.tc1 != 0 and msg.ts1 != 0:  # phản hồi cho yêu cầu của mình
                     self.clock_sync.update(msg.ts1, msg.tc1, time.monotonic_ns())
+            elif mtype == "HEARTBEAT":
+                self._update_heartbeat_state(msg)
 
     def connect(self):
         """Thiết lập kết nối MAVLink và đợi Heartbeat từ ArduPilot / Pixhawk 6C."""
@@ -132,14 +203,16 @@ class MAVLinkClient:
                 f"Không nhận được heartbeat MAVLink từ {self.conn_str} trong {self.heartbeat_timeout}s. "
                 "Kiểm tra lại ArduPilot SITL hoặc dây cáp UART nối Pixhawk 6C (TELEM2)."
             )
+        self._update_heartbeat_state(heartbeat)
         print(
             f"[*] [MAVLinkClient] Đã kết nối thành công "
-            f"(system={self.master.target_system}, component={self.master.target_component})!"
+            f"(system={self.master.target_system}, component={self.master.target_component}, "
+            f"mode={self.flight_mode}, armed={self.is_armed})!"
         )
         self._start_reader()
 
     def send_heartbeat_if_needed(self):
-        """Gửi heartbeat định kỳ (1 Hz) từ Raspberry Pi 5 / PC tới Pixhawk 6C."""
+        """Gửi heartbeat định kỳ (1 Hz), TIMESYNC và tự khôi phục tần số ATTITUDE nếu bị tụt."""
         if self.dry_run or self.master is None:
             return
         now = time.monotonic()
@@ -155,6 +228,22 @@ class MAVLinkClient:
                 0,
             )
             self._last_heartbeat = now
+        if self.telemetry_enabled or self.on_attitude is not None:
+            with self._state_lock:
+                win_dt = now - self._att_win_start
+                if win_dt >= 2.0:
+                    hz = self._att_win_count / win_dt
+                    self._last_att_hz = hz
+                    self._att_win_count = 0
+                    self._att_win_start = now
+                else:
+                    hz = None
+            if hz is not None:
+                # Tự khôi phục khi SITL/MAVProxy ghi đè streamrate về ~2.6-4 Hz; im lặng tuyệt đối khi đạt >= 15 Hz
+                min_expected_hz = min(self.attitude_hz * 0.4, 15.0)
+                if hz < min_expected_hz and (now - self._last_att_rate_req) >= 2.0:
+                    self._request_attitude_rate(now=now)
+                    self._att_rate_reasserts += 1
 
     def _simulate_attitude(self, yaw_rate_cmd: float, delay_s: float = 0.08):
         """Dry-run: giả lập đáp ứng bậc 1 của drone (trễ 80ms, hệ số 0.8) để test bù trễ/đo đáp ứng."""
@@ -178,6 +267,7 @@ class MAVLinkClient:
 
     def release_rc_override(self):
         """Trả quyền điều khiển các kênh RC về tay cầm phát sóng."""
+        self._rc_override_active = False
         if self.dry_run or self.master is None:
             return
         self.master.mav.rc_channels_override_send(
@@ -186,9 +276,11 @@ class MAVLinkClient:
             0, 0, 0, 0, 0, 0, 0, 0,
         )
 
-    def send_control_command(self, cmd: ControlCommand) -> float:
+    def send_control_command(self, cmd: ControlCommand, active: bool = True) -> float:
         """
         Gửi lệnh điều khiển tới ArduPilot / Pixhawk 6C theo phương thức đã chọn.
+        - `active=False` (trạng thái IDLE): khi dùng `rc_override` sẽ tự động nhả kênh 4 về tay cầm.
+        - Khi dùng `guided_nogps`: chặn gửi nếu `nogps_thrust <= 0.0` để tránh tắt ga trên không.
         Trả về thời điểm gửi (time.monotonic()) để đo độ trễ.
         """
         if self.dry_run or self.master is None:
@@ -213,6 +305,14 @@ class MAVLinkClient:
                 yaw_rate_rad_s,          # yaw_rate (rad/s)
             )
         elif self.control_method == "guided_nogps":
+            if self.nogps_thrust <= 0.0:
+                if not self._warned_nogps_zero:
+                    print(
+                        "[!] [MAVLinkClient - SAFETY] Chặn gửi guided_nogps vì nogps_thrust <= 0.0 "
+                        "(tránh mất lực nâng đột ngột). Hãy cấu hình nogps_thrust > 0.0 trước khi dùng."
+                    )
+                    self._warned_nogps_zero = True
+                return time.monotonic()
             self.master.mav.set_attitude_target_send(
                 time_boot_ms,
                 self.master.target_system,
@@ -225,7 +325,12 @@ class MAVLinkClient:
                 self.nogps_thrust,
             )
         elif self.control_method == "rc_override":
+            if not active:
+                if self._rc_override_active:
+                    self.release_rc_override()
+                return time.monotonic()
             yaw_pwm = self.yaw_rate_to_pwm(cmd.yaw_rate)
+            self._rc_override_active = True
             self.master.mav.rc_channels_override_send(
                 self.master.target_system,
                 self.master.target_component,

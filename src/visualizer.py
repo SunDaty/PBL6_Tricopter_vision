@@ -28,13 +28,17 @@ class TelemetryStats:
     error_deg_now: Optional[float] = None
     reacquire_count: int = 0
     predicted_x_px: Optional[float] = None
+    in_deadband: bool = False
+    flight_mode: str = ""
+    is_armed: bool = False
 
 class TrackingVisualizer:
     """
     Module hiển thị giao diện HUD trực quan và gọn nhẹ lên cửa sổ Camera:
-    - hud_mode='minimal' (mặc định): siêu nhẹ, không frame.copy()/addWeighted, chỉ vẽ bbox,
+    - hud_mode='minimal' (mặc định cho RPi 5): siêu nhẹ, không frame.copy()/addWeighted, chỉ vẽ bbox,
       đường tâm và 1 dòng trạng thái ngắn để chọn mục tiêu trên Flask mà không tốn CPU.
-    - hud_mode='full': vẽ đầy đủ bảng Telemetry + bảng Debug.
+    - hud_mode='full' (mặc định cho Mô phỏng): vẽ đầy đủ 2 biên Hysteresis Deadband, trạng thái
+      TRACK/COAST/HOLD, bảng Telemetry + bảng Debug.
     - hud_mode='off': tắt hoàn toàn việc vẽ HUD.
     """
     def __init__(
@@ -42,6 +46,7 @@ class TrackingVisualizer:
         frame_width: int = 640,
         frame_height: int = 480,
         yaw_deadband_px: float = 15.0,
+        yaw_deadband_exit_px: Optional[float] = None,
         terminal_log_interval: float = 0.0,
         fps_alpha: float = 0.15,
         hud_mode: str = "minimal",
@@ -50,7 +55,12 @@ class TrackingVisualizer:
         self.frame_height = frame_height
         self.center_x = int(frame_width / 2)
         self.center_y = int(frame_height / 2)
-        self.yaw_deadband = int(yaw_deadband_px)
+        self.yaw_deadband = int(round(yaw_deadband_px))
+        self.yaw_deadband_exit = (
+            max(self.yaw_deadband, int(round(yaw_deadband_exit_px)))
+            if yaw_deadband_exit_px is not None
+            else self.yaw_deadband
+        )
         self.terminal_log_interval = float(terminal_log_interval)
         self.fps_alpha = fps_alpha
         mode = str(hud_mode).lower()
@@ -77,15 +87,39 @@ class TrackingVisualizer:
         self._prev_frame_time = current_time
         return self._smoothed_fps
 
-    def _draw_center_guide(self, frame: np.ndarray):
-        """Vẽ đường tâm dọc và hai biên vùng chết góc Yaw."""
-        left_db = max(0, self.center_x - self.yaw_deadband)
-        right_db = min(self.frame_width - 1, self.center_x + self.yaw_deadband)
+    @staticmethod
+    def _draw_dashed_vline(frame: np.ndarray, x: int, y1: int, y2: int, color: tuple[int, int, int]):
+        for y in range(y1, y2, 12):
+            cv2.line(frame, (x, y), (x, min(y2, y + 6)), color, 1)
 
-        cv2.line(frame, (self.center_x, 28), (self.center_x, self.frame_height - 24), (255, 255, 0), 1)
-        cv2.line(frame, (left_db, 28), (left_db, self.frame_height - 24), (0, 200, 200), 1)
-        cv2.line(frame, (right_db, 28), (right_db, self.frame_height - 24), (0, 200, 200), 1)
+    def _draw_center_guide(self, frame: np.ndarray, in_deadband: bool = False):
+        """Vẽ đường tâm dọc cùng 2 cặp biên vùng chết Hysteresis (enter nét liền, exit nét đứt)."""
+        y_top, y_bot = 28, self.frame_height - 24
+        cv2.line(frame, (self.center_x, y_top), (self.center_x, y_bot), (255, 255, 0), 1)
         cv2.line(frame, (self.center_x - 8, self.center_y), (self.center_x + 8, self.center_y), (255, 255, 0), 1)
+
+        if self.yaw_deadband > 0:
+            enter_color = (0, 230, 120) if in_deadband else (0, 200, 200)
+            left_in = max(0, self.center_x - self.yaw_deadband)
+            right_in = min(self.frame_width - 1, self.center_x + self.yaw_deadband)
+            cv2.line(frame, (left_in, y_top), (left_in, y_bot), enter_color, 1)
+            cv2.line(frame, (right_in, y_top), (right_in, y_bot), enter_color, 1)
+
+        if self.yaw_deadband_exit > self.yaw_deadband:
+            exit_color = (80, 210, 140) if in_deadband else (120, 175, 175)
+            left_ex = max(0, self.center_x - self.yaw_deadband_exit)
+            right_ex = min(self.frame_width - 1, self.center_x + self.yaw_deadband_exit)
+            self._draw_dashed_vline(frame, left_ex, y_top, y_bot, exit_color)
+            self._draw_dashed_vline(frame, right_ex, y_top, y_bot, exit_color)
+            cv2.putText(
+                frame,
+                f"DB {self.yaw_deadband}/{self.yaw_deadband_exit}px",
+                (max(4, left_ex - 6), y_bot - 4),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.35,
+                exit_color,
+                1,
+            )
 
     def _draw_targets(
         self,
@@ -137,41 +171,60 @@ class TrackingVisualizer:
 
     def _draw_overlay(self, frame: np.ndarray, stats: TelemetryStats):
         """Vẽ thanh trạng thái trên cùng, hộp Telemetry góc trái và hướng dẫn ở đáy ảnh."""
-        # 1. Thanh trạng thái trên cùng
-        if stats.locked_id is None:
-            status_text = "STATUS: HOVERING - Left-click a person to follow"
+        # 1. Thanh trạng thái trên cùng (đồng bộ 4 trạng thái IDLE / TRACK / COAST / SEARCH_HOLD)
+        if stats.locked_id is None or stats.state == "IDLE":
+            status_text = "STATUS: IDLE (HOVER) - Left-click a person to follow"
             status_color = (0, 215, 255)
-        elif stats.error_x_px is None:
+        elif stats.state == "COAST":
             status_text = (
-                f"STATUS: ID #{stats.locked_id} OCCLUDED "
-                f"({stats.occlusion_elapsed_s:.1f}s / {stats.lost_timeout_s:.1f}s) - HOVERING"
+                f"STATUS: COAST #{stats.locked_id} "
+                f"({stats.occlusion_elapsed_s:.1f}s) - Predicting"
             )
-            status_color = (0, 165, 255)
+            status_color = (0, 180, 255)
+        elif stats.state == "SEARCH_HOLD" or stats.error_x_px is None:
+            status_text = (
+                f"STATUS: SEARCH_HOLD #{stats.locked_id} "
+                f"({stats.occlusion_elapsed_s:.1f}s / {stats.lost_timeout_s:.1f}s)"
+            )
+            status_color = (0, 140, 255)
         else:
-            status_text = f"STATUS: FOLLOWING ID #{stats.locked_id}"
+            status_text = f"STATUS: TRACK #{stats.locked_id}"
+            if stats.in_deadband:
+                status_text += " [DEADBAND]"
+            if stats.reacquire_count > 0:
+                status_text += f" | RE-ACQ:{stats.reacquire_count}"
             status_color = (0, 255, 0)
 
         cv2.rectangle(frame, (0, 0), (self.frame_width, 26), (20, 20, 20), -1)
-        cv2.putText(frame, status_text, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.50, status_color, 2)
+        cv2.putText(frame, status_text, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.48, status_color, 2)
 
-        # 2. Hộp Telemetry góc trên trái
-        panel_x, panel_y, panel_w, panel_h = 8, 32, 245, 104
+        if stats.flight_mode and stats.flight_mode != "UNKNOWN":
+            fc_tag = f"{stats.flight_mode} {'ARM' if stats.is_armed else 'DISARM'}"
+            (fw, _), _ = cv2.getTextSize(fc_tag, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
+            fc_color = (0, 255, 120) if stats.is_armed else (180, 180, 180)
+            cv2.putText(frame, fc_tag, (self.frame_width - fw - 10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.44, fc_color, 1)
+
+        # 2. Hộp Telemetry góc trên trái (chừa khoảng trống sạch cho vùng deadband ở tâm)
+        panel_x, panel_y, panel_w, panel_h = 8, 32, 246, 122
         overlay = frame.copy()
         cv2.rectangle(overlay, (panel_x, panel_y), (panel_x + panel_w, panel_y + panel_h), (15, 15, 15), -1)
         cv2.addWeighted(overlay, 0.65, frame, 0.35, 0, frame)
 
         locked_str = f"#{stats.locked_id}" if stats.locked_id is not None else "None"
         err_x_str = f"{stats.error_x_px:+.0f}px" if stats.error_x_px is not None else "N/A"
+        err_deg_str = f"{stats.error_deg_now:+.1f}deg" if stats.error_deg_now is not None else "N/A"
         if stats.current_height_px is not None and stats.ref_height_px is not None:
-            dist_str = f"{stats.current_height_px:.0f} / {stats.ref_height_px:.0f} px"
+            dist_str = f"{stats.current_height_px:.0f}/{stats.ref_height_px:.0f}px"
         else:
             dist_str = "N/A"
+        db_tag = " [DB]" if stats.in_deadband else ""
 
         lines = [
             f"FPS: {stats.fps:.1f} | AI: {stats.infer_latency_ms:.1f} ms",
             f"Persons: {stats.num_targets} | Locked: {locked_str}",
-            f"Yaw Err: {err_x_str} | BoxH: {dist_str}",
-            f"YawRate: {stats.yaw_rate_deg_s:+.2f} deg/s",
+            f"YawErr : {err_x_str} ({err_deg_str})",
+            f"BoxH   : {dist_str}",
+            f"YawRate: {stats.yaw_rate_deg_s:+.2f} deg/s{db_tag}",
             f"Vel Vx : {stats.vx_m_s:+.2f} m/s",
         ]
         for i, line in enumerate(lines):
@@ -181,13 +234,13 @@ class TrackingVisualizer:
                 (panel_x + 8, panel_y + 18 + i * 18),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.42,
-                (0, 255, 0) if i in (0, 3, 4) else (230, 230, 230),
+                (0, 255, 0) if i in (0, 4, 5) else (230, 230, 230),
                 1,
             )
 
-        # 2b. Panel debug bên phải (khi bật --debug)
+        # 2b. Panel debug bên phải (khi bật --debug, chừa khoảng trống sạch cho vùng deadband)
         if stats.debug_lines:
-            dw = 290
+            dw = 252
             dx = self.frame_width - dw - 8
             dh = 8 + 17 * len(stats.debug_lines)
             overlay = frame.copy()
@@ -201,10 +254,10 @@ class TrackingVisualizer:
         cv2.rectangle(frame, (0, self.frame_height - 22), (self.frame_width, self.frame_height), (20, 20, 20), -1)
         cv2.putText(
             frame,
-            "Left-Click: Select Target & Follow | Q: Quit",
+            "L-Click: Lock | R: Reset/Hover | H: HUD | D: Debug | Q: Quit",
             (10, self.frame_height - 7),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
+            0.40,
             (215, 215, 215),
             1,
         )
@@ -278,7 +331,7 @@ class TrackingVisualizer:
             self._draw_minimal(frame, detections, stats)
             return frame
 
-        self._draw_center_guide(frame)
+        self._draw_center_guide(frame, in_deadband=stats.in_deadband)
         self._draw_targets(frame, detections, stats)
         if stats.state in ("COAST", "SEARCH_HOLD") and stats.predicted_x_px is not None:
             px = max(0, min(self.frame_width - 1, int(round(stats.predicted_x_px))))

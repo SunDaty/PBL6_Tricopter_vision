@@ -13,7 +13,7 @@ detector:
   model_dir: models/yolov8n_ncnn_model
   imgsz: 640
   conf_thresh: 0.20            # hạ từ 0.45 để bật tầng 2 ByteTrack nối track khi ảnh hơi mờ
-  track_activation_threshold: 0.45  # chỉ conf >= 0.55 mới khởi tạo track mới
+  track_activation_threshold: 0.45  # chỉ conf >= 0.45 mới khởi tạo track mới
   lost_track_buffer: 30
   minimum_matching_threshold: 0.85
   ego_motion_comp: true
@@ -43,6 +43,7 @@ tracker:
     height_ratio: [0.65, 1.5]
     use_color_hist: true
     hist_min_corr: 0.45
+    grace_s: 0.08              # chờ 80ms (~2-3 frame) trước khi RE-ACQ chống nhảy ping-pong ID
     single_person_fallback: true
 
 telemetry:

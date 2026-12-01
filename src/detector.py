@@ -142,13 +142,10 @@ class HumanDetector:
         self._anchor_points, self._stride_tensor = _make_anchors(self.imgsz)
         self._dfl_proj = np.arange(REG_MAX, dtype=np.float32)
         self.projector = BearingProjector(frame_width=frame_width, hfov_deg=hfov_deg)
+        self._last_valid_psi: Optional[float] = None
+        self._last_used_world: Optional[bool] = None
         # Giữ frame_rate=30 (mặc định supervision) để lost_track_buffer ứng đúng số frame
-        self.tracker = sv.ByteTrack(
-            track_activation_threshold=self.track_activation_threshold,
-            lost_track_buffer=self.lost_track_buffer,
-            minimum_matching_threshold=self.minimum_matching_threshold,
-            frame_rate=30,
-        )
+        self.tracker = self._create_bytetrack()
 
         print(
             f"[*] [HumanDetector] Đã nạp NCNN ({self.param_path.name}, "
@@ -257,6 +254,14 @@ class HumanDetector:
 
         return sv.Detections(xyxy=xyxy, confidence=confidences, class_id=class_ids)
 
+    def _create_bytetrack(self) -> sv.ByteTrack:
+        return sv.ByteTrack(
+            track_activation_threshold=self.track_activation_threshold,
+            lost_track_buffer=self.lost_track_buffer,
+            minimum_matching_threshold=self.minimum_matching_threshold,
+            frame_rate=30,
+        )
+
     def track_detections(
         self,
         sv_detections: sv.Detections,
@@ -264,10 +269,26 @@ class HumanDetector:
     ) -> list[DetectedPerson]:
         """
         Cập nhật ByteTrack từ danh sách sv.Detections, có tùy chọn bù chuyển động quay yaw (psi rad).
+        Bảo đảm tính nhất quán hệ tọa độ cho bộ lọc Kalman ByteTrack:
+        - Nếu telemetry rớt `psi=None` tạm thời sau khi đã dùng world coords, giữ `_last_valid_psi`
+          để tránh nhảy tọa độ hàng trăm pixel gây đứt track.
+        - Nếu buộc phải chuyển đổi lần đầu từ image -> world coords, khởi tạo lại ByteTrack sạch.
         """
-        if psi is not None and len(sv_detections) > 0:
+        eff_psi = psi
+        if eff_psi is not None:
+            self._last_valid_psi = float(eff_psi)
+        elif self._last_used_world and self._last_valid_psi is not None:
+            # Tránh nhảy hệ tọa độ world -> image khi gói ATTITUDE bị trễ tạm thời
+            eff_psi = self._last_valid_psi
+
+        use_world = eff_psi is not None
+        if self._last_used_world is not None and use_world != self._last_used_world:
+            self.tracker = self._create_bytetrack()
+        self._last_used_world = use_world
+
+        if use_world and len(sv_detections) > 0:
             sv_detections = sv.Detections(
-                xyxy=self.projector.boxes_to_world(sv_detections.xyxy, psi),
+                xyxy=self.projector.boxes_to_world(sv_detections.xyxy, eff_psi),
                 confidence=sv_detections.confidence,
                 class_id=sv_detections.class_id,
             )
@@ -277,8 +298,8 @@ class HumanDetector:
             return []
 
         boxes = tracked.xyxy
-        if psi is not None and len(boxes) > 0:
-            boxes = self.projector.boxes_to_image(boxes, psi)
+        if use_world and len(boxes) > 0:
+            boxes = self.projector.boxes_to_image(boxes, eff_psi)
 
         detections: list[DetectedPerson] = []
         for box, track_id, conf in zip(boxes, tracked.tracker_id, tracked.confidence):

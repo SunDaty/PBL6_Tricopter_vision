@@ -35,6 +35,7 @@ class GazeboCamera(BaseCamera):
         self._has_new_frame = False
         self._latest_ts: Optional[float] = None
         self._gz_node = None
+        self._warned_format = False
 
     def start(self):
         try:
@@ -43,7 +44,7 @@ class GazeboCamera(BaseCamera):
         except ImportError as exc:
             raise RuntimeError(
                 "Không tìm thấy thư viện gz.transport13. "
-                "Nếu đang chạy trên Raspberry Pi 5, hãy dùng '--mode real'."
+                "Nếu đang chạy trên Raspberry Pi 5, hãy dùng '--real'."
             ) from exc
 
         self._gz_node = Node()
@@ -53,11 +54,23 @@ class GazeboCamera(BaseCamera):
 
     def _on_image(self, msg):
         h, w = int(msg.height), int(msg.width)
-        if h <= 0 or w <= 0 or len(msg.data) != h * w * 3:
+        data_len = len(msg.data)
+        if h <= 0 or w <= 0:
             return
-        buf = np.frombuffer(msg.data, dtype=np.uint8)
-        frame_rgb = buf.reshape((h, w, 3))
-        frame_bgr = cv2.cvtColor(frame_rgb, cv2.COLOR_RGB2BGR)
+        if data_len == h * w * 3:
+            buf = np.frombuffer(msg.data, dtype=np.uint8)
+            frame_bgr = cv2.cvtColor(buf.reshape((h, w, 3)), cv2.COLOR_RGB2BGR)
+        elif data_len == h * w * 4:
+            buf = np.frombuffer(msg.data, dtype=np.uint8)
+            frame_bgr = cv2.cvtColor(buf.reshape((h, w, 4)), cv2.COLOR_RGBA2BGR)
+        else:
+            if not self._warned_format:
+                print(
+                    f"[!] [GazeboCamera] Định dạng ảnh không hỗ trợ: {w}x{h}, "
+                    f"len={data_len} bytes (kỳ vọng RGB8={h * w * 3} hoặc RGBA8={h * w * 4})."
+                )
+                self._warned_format = True
+            return
         with self._lock:
             self._latest_frame = frame_bgr
             self._latest_ts = time.monotonic()
@@ -73,6 +86,14 @@ class GazeboCamera(BaseCamera):
         if (frame.shape[1], frame.shape[0]) != (self.width, self.height):
             frame = cv2.resize(frame, (self.width, self.height))
         return frame
+
+    def stop(self):
+        if self._gz_node is not None:
+            try:
+                self._gz_node.unsubscribe(self.topic)
+            except Exception:
+                pass
+            self._gz_node = None
 
 
 class PiCameraV3(BaseCamera):
